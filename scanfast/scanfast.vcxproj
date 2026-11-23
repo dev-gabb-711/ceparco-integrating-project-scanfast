@@ -133,6 +133,7 @@
     <ClCompile Include="..\third_party\quirc\identify.c" />
     <ClCompile Include="..\third_party\quirc\quirc.c" />
     <ClCompile Include="..\third_party\quirc\version_db.c" />
+    <ClCompile Include="avx2_sauvola.c" />
     <ClCompile Include="baseline_sauvola.c" />
     <ClCompile Include="main.c" />
   </ItemGroup>

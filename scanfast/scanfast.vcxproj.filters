@@ -33,6 +33,9 @@
     <ClCompile Include="..\third_party\quirc\version_db.c">
       <Filter>Source Files</Filter>
     </ClCompile>
+    <ClCompile Include="avx2_sauvola.c">
+      <Filter>Source Files</Filter>
+    </ClCompile>
   </ItemGroup>
   <ItemGroup>
     <ClInclude Include="..\include\scanfast.h">

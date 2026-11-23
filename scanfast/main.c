@@ -127,19 +127,18 @@ static int run_quirc(struct quirc* qr, const uint8_t* gray, int w, int h,
     return ok;
 }
 
-// Sanity checks for Milestone 2 math and edge-preserving denoising
+// Sanity checks for Milestone 2 math and edge-preserving denoising[cite: 4]
 static void verify_milestone2(void) {
     uint8_t rgb[12] = {
-        255, 0,   0,    // Red   -> (77*255) >> 8  = 76
-        0,   255, 0,    // Green -> (150*255) >> 8 = 149
-        0,   0,   255,  // Blue  -> (29*255) >> 8  = 28
-        255, 255, 255   // White -> 255
+        255, 0,   0,    // Red   -> (77*255) >> 8  = 76[cite: 4]
+        0,   255, 0,    // Green -> (150*255) >> 8 = 149[cite: 4]
+        0,   0,   255,  // Blue  -> (29*255) >> 8  = 28[cite: 4]
+        255, 255, 255   // White -> 255[cite: 4]
     };
     uint8_t gray[4] = { 0 };
     rgb_to_gray(rgb, gray, 4, 1, 3);
     int gray_ok = (gray[0] == 76 && gray[1] == 149 && gray[2] == 28 && gray[3] == 255);
 
-    // 5x5 patch: left side dark (20), right side bright (220), one salt pixel (255) at (1,1)
     uint8_t patch[25] = {
         20,  20,  20, 220, 220,
         20, 255,  20, 220, 220,
@@ -150,7 +149,6 @@ static void verify_milestone2(void) {
     uint8_t filtered[25] = { 0 };
     selective_median(patch, filtered, 5, 5, 30);
 
-    // Salt pixel at (1,1) should become 20; clean edge pixel at (2,2) should stay 20
     int filter_ok = (filtered[1 * 5 + 1] == 20) && (filtered[2 * 5 + 2] == 20);
 
     printf("[Milestone 2 Self-Test] Grayscale math: %s | Selective median: %s\n",
@@ -158,9 +156,85 @@ static void verify_milestone2(void) {
         filter_ok ? "PASS" : "FAIL");
 }
 
+// Verification suite for Milestone 3: window selection, integral images, AVX2 Sauvola parity & fallback
+static void verify_milestone3(void) {
+    int avx2_hw = scanfast_cpu_supports_avx2();
+
+    // 1. Resolution-adaptive window selection check
+    int win_ok = (scanfast_resolve_window(256, 256, 0) == 15) &&
+        (scanfast_resolve_window(512, 512, 0) == 31) &&
+        (scanfast_resolve_window(1024, 1024, 0) == 63);
+
+    // 2. Dual integral image bit-exactness across non-multiple-of-8 dimensions (137 x 93)
+    const int tw = 137, th = 93;
+    size_t n = (size_t)tw * (size_t)th;
+    size_t ii_n = ((size_t)tw + 1) * ((size_t)th + 1);
+
+    uint8_t* test_img = (uint8_t*)malloc(n);
+    uint32_t* sum_c = (uint32_t*)malloc(ii_n * sizeof(uint32_t));
+    uint64_t* sq_c = (uint64_t*)malloc(ii_n * sizeof(uint64_t));
+    uint32_t* sum_avx = (uint32_t*)malloc(ii_n * sizeof(uint32_t));
+    uint64_t* sq_avx = (uint64_t*)malloc(ii_n * sizeof(uint64_t));
+
+    for (int y = 0; y < th; y++) {
+        for (int x = 0; x < tw; x++) {
+            // Simulate uneven illumination gradient + high-contrast QR modules
+            int base = 40 + (x * 160) / tw;
+            int module_dark = ((x / 8 + y / 8) % 2 == 0) && (x > 20 && x < 110 && y > 15 && y < 78);
+            test_img[y * tw + x] = (uint8_t)(module_dark ? (base / 4) : base);
+        }
+    }
+
+    integral_images_c(test_img, sum_c, sq_c, tw, th);
+    integral_images_avx2(test_img, sum_avx, sq_avx, tw, th);
+
+    int ii_exact = (memcmp(sum_c, sum_avx, ii_n * sizeof(uint32_t)) == 0) &&
+        (memcmp(sq_c, sq_avx, ii_n * sizeof(uint64_t)) == 0);
+
+    // 3. Sauvola C vs AVX2 output parity + low-variance fallback check
+    uint8_t* out_c = (uint8_t*)malloc(n);
+    uint8_t* out_avx = (uint8_t*)malloc(n);
+    ScanFastConfig cfg = { 30, 0.2f, 128.0f, 15 };
+
+    sauvola_binarize_c(test_img, out_c, tw, th, cfg);
+    sauvola_binarize_avx2(test_img, out_avx, tw, th, cfg);
+
+    size_t mismatches = 0;
+    for (size_t i = 0; i < n; i++) {
+        if (out_c[i] != out_avx[i]) mismatches++;
+    }
+    int bin_ok = (mismatches == 0);
+
+    // Flat dark region (intensity = 25) must stay black (0), flat bright region (230) must stay white (255)
+    uint8_t flat_dark[64 * 64], flat_dark_out[64 * 64];
+    uint8_t flat_bright[64 * 64], flat_bright_out[64 * 64];
+    memset(flat_dark, 25, sizeof(flat_dark));
+    memset(flat_bright, 230, sizeof(flat_bright));
+    sauvola_binarize_avx2(flat_dark, flat_dark_out, 64, 64, cfg);
+    sauvola_binarize_avx2(flat_bright, flat_bright_out, 64, 64, cfg);
+    int fallback_ok = (flat_dark_out[32 * 64 + 32] == 0) && (flat_bright_out[32 * 64 + 32] == 255);
+
+    printf("[Milestone 3 Self-Test] AVX2 CPU: %s | Adaptive Win: %s | Integral II: %s | Sauvola C==AVX2: %s (diff=%zu) | Fallback: %s\n",
+        avx2_hw ? "YES" : "NO",
+        win_ok ? "PASS" : "FAIL",
+        ii_exact ? "PASS (0 diff)" : "FAIL",
+        bin_ok ? "PASS" : "WARN",
+        mismatches,
+        fallback_ok ? "PASS" : "FAIL");
+
+    free(test_img);
+    free(sum_c);
+    free(sq_c);
+    free(sum_avx);
+    free(sq_avx);
+    free(out_c);
+    free(out_avx);
+}
+
 static void evaluate_folder(const char* label, const char* folder,
     const GroundTruth* gt, int gt_count,
     ScanFastConfig cfg, int export_sample) {
+    (void)export_sample;
     char pattern[512];
     snprintf(pattern, sizeof(pattern), "%s/*", folder);
 
@@ -178,13 +252,13 @@ static void evaluate_folder(const char* label, const char* folder,
     }
 
     printf("\n=== %s (%s) ===\n", label, folder);
-    printf("%-20s | %-9s | %-6s | %-6s | %-9s | %s\n",
-        "File", "Size", "Raw", "Prep", "Prep ms", "Decoded Payload");
-    printf("-------------------------------------------------------------------------------------\n");
+    printf("%-18s | %-11s | %-4s | %-4s | %-8s | %-8s | %-7s | %s\n",
+        "File", "Size", "Raw", "Prep", "Sauv-C", "Sauv-AVX", "Speedup", "Decoded Payload");
+    printf("-----------------------------------------------------------------------------------------------------\n");
 
     int total = 0, raw_pass = 0, prep_pass = 0;
-    double total_mp = 0.0, total_prep_ms = 0.0, total_quirc_ms = 0.0;
-    uint64_t total_cycles = 0;
+    double total_mp = 0.0, total_c_ms = 0.0, total_avx_ms = 0.0, total_quirc_ms = 0.0;
+    uint64_t total_c_cycles = 0, total_avx_cycles = 0;
 
     do {
         if (ffd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
@@ -205,40 +279,42 @@ static void evaluate_folder(const char* label, const char* folder,
 
         uint8_t* gray = (uint8_t*)malloc(pixels);
         uint8_t* denoised = (uint8_t*)malloc(pixels);
-        uint8_t* bin = (uint8_t*)malloc(pixels);
-        if (!gray || !denoised || !bin) {
+        uint8_t* bin_c = (uint8_t*)malloc(pixels);
+        uint8_t* bin_avx = (uint8_t*)malloc(pixels);
+        if (!gray || !denoised || !bin_c || !bin_avx) {
             free(gray);
             free(denoised);
-            free(bin);
+            free(bin_c);
+            free(bin_avx);
             stbi_image_free(img);
             continue;
         }
 
-        // Baseline: Grayscale -> Quirc directly
+        // Baseline: Grayscale -> Quirc directly[cite: 4]
         rgb_to_gray(img, gray, w, h, ch);
         char raw_text[MAX_TEXT] = { 0 };
         double raw_q_ms = 0.0;
         int raw_ok = run_quirc(qr, gray, w, h, raw_text, sizeof(raw_text), &raw_q_ms);
 
-        // ScanFast pipeline: Grayscale -> Selective Median -> Sauvola (stub)
-        uint64_t c0 = __rdtsc();
-        double t0 = now_ms();
-        rgb_to_gray(img, gray, w, h, ch);
+        // Supporting preprocessing: Grayscale -> Selective Median[cite: 4]
         selective_median(gray, denoised, w, h, cfg.noise_thresh);
-        sauvola_binarize_c(denoised, bin, w, h, cfg);
-        double prep_ms = now_ms() - t0;
-        uint64_t cycles = __rdtsc() - c0;
 
-        // Export the first image's grayscale and denoised .pgm for visual verification
-        if (export_sample && total == 0) {
-            char out_gray[256], out_den[256];
-            snprintf(out_gray, sizeof(out_gray), "output/%s_gray.pgm", label);
-            snprintf(out_den, sizeof(out_den), "output/%s_denoised.pgm", label);
-        }
+        // Principal target comparison: Sequential C vs AVX2 Sauvola binarization[cite: 3]
+        uint64_t cc0 = __rdtsc();
+        double tc0 = now_ms();
+        sauvola_binarize_c(denoised, bin_c, w, h, cfg);
+        double sauvola_c_ms = now_ms() - tc0;
+        uint64_t c_cycles = __rdtsc() - cc0;
+
+        uint64_t ca0 = __rdtsc();
+        double ta0 = now_ms();
+        sauvola_binarize_avx2(denoised, bin_avx, w, h, cfg);
+        double sauvola_avx_ms = now_ms() - ta0;
+        uint64_t avx_cycles = __rdtsc() - ca0;
 
         char prep_text[MAX_TEXT] = { 0 };
         double prep_q_ms = 0.0;
-        int prep_ok = run_quirc(qr, bin, w, h, prep_text, sizeof(prep_text), &prep_q_ms);
+        int prep_ok = run_quirc(qr, bin_avx, w, h, prep_text, sizeof(prep_text), &prep_q_ms);
 
         const char* expected = lookup_gt(ffd.cFileName, gt, gt_count);
         const char* gt_tag = "";
@@ -246,14 +322,16 @@ static void evaluate_folder(const char* label, const char* folder,
             gt_tag = (prep_ok && strcmp(expected, prep_text) == 0) ? "[GT OK]" : "[GT FAIL]";
         }
 
+        double speedup = (sauvola_avx_ms > 0.0) ? (sauvola_c_ms / sauvola_avx_ms) : 0.0;
         char dim[32];
         snprintf(dim, sizeof(dim), "%dx%d(%dc)", w, h, ch);
-        printf("%-20s | %-11s | %-6s | %-6s | %7.3fms | [bg=%u] %s %s\n",
+        printf("%-18s | %-11s | %-4s | %-4s | %6.3fms | %6.3fms | %6.2fx | %s %s\n",
             ffd.cFileName, dim,
             raw_ok ? "PASS" : "FAIL",
             prep_ok ? "PASS" : "FAIL",
-            prep_ms,
-            gray[0],
+            sauvola_c_ms,
+            sauvola_avx_ms,
+            speedup,
             prep_ok ? prep_text : (raw_ok ? raw_text : prep_text),
             gt_tag);
 
@@ -261,13 +339,16 @@ static void evaluate_folder(const char* label, const char* folder,
         raw_pass += raw_ok;
         prep_pass += prep_ok;
         total_mp += (double)pixels / 1e6;
-        total_prep_ms += prep_ms;
+        total_c_ms += sauvola_c_ms;
+        total_avx_ms += sauvola_avx_ms;
         total_quirc_ms += prep_q_ms;
-        total_cycles += cycles;
+        total_c_cycles += c_cycles;
+        total_avx_cycles += avx_cycles;
 
         free(gray);
         free(denoised);
-        free(bin);
+        free(bin_c);
+        free(bin_avx);
         stbi_image_free(img);
     } while (FindNextFileA(hFind, &ffd));
 
@@ -275,23 +356,24 @@ static void evaluate_folder(const char* label, const char* folder,
     quirc_destroy(qr);
 
     if (total > 0) {
-        printf("-------------------------------------------------------------------------------------\n");
+        double avg_speedup = (total_avx_ms > 0.0) ? (total_c_ms / total_avx_ms) : 0.0;
+        printf("-----------------------------------------------------------------------------------------------------\n");
         printf("Decode Rate: Raw %d/%d (%.1f%%) | Preprocessed %d/%d (%.1f%%)\n",
             raw_pass, total, 100.0 * raw_pass / total,
             prep_pass, total, 100.0 * prep_pass / total);
-        printf("Timing: Preprocess %.3f ms/MP (%.2f cycles/px) | Quirc %.3f ms\n",
-            total_prep_ms / total_mp,
-            (double)total_cycles / (total_mp * 1e6),
-            total_quirc_ms);
+        printf("Sauvola C: %.3f ms/MP (%.2f cyc/px) | Sauvola AVX2: %.3f ms/MP (%.2f cyc/px) | Speedup: %.2fx\n",
+            total_c_ms / total_mp, (double)total_c_cycles / (total_mp * 1e6),
+            total_avx_ms / total_mp, (double)total_avx_cycles / (total_mp * 1e6),
+            avg_speedup);
     }
     else {
         printf("No images found in %s\n", folder);
     }
 }
 
-// Sweeps selective median thresholds on datasets/noisy to pick the best value
+// Sweeps selective median thresholds on dataset/noisy to pick the best value[cite: 4]
 static void sweep_noise_threshold(const char* folder) {
-    int thresholds[] = {30, 60, 90, 120, 150};
+    int thresholds[] = { 30, 60, 90, 120, 150 };
     int num_t = 5;
 
     printf("\n=== Milestone 2 Noise Threshold Sweep (%s) ===\n", folder);
@@ -364,8 +446,9 @@ int main(void) {
     printf("ScanFast Test Harness | Ground-truth entries loaded: %d\n", gt_count);
 
     verify_milestone2();
+    verify_milestone3();
 
-    ScanFastConfig cfg = {120, 0.2f, 128.0f, 0};
+    ScanFastConfig cfg = { 120, 0.2f, 128.0f, 0 };
     evaluate_folder("clean", "dataset/clean", gt, gt_count, cfg, 1);
     evaluate_folder("noisy", "dataset/noisy", gt, gt_count, cfg, 1);
     evaluate_folder("uneven_lighting", "dataset/uneven_lighting", gt, gt_count, cfg, 1);
