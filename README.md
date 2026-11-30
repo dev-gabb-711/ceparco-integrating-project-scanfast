@@ -28,7 +28,7 @@ Melanio, Marion Zane
 - <mark>Summarize the results and limitations of the implementation.</mark>
 
 ## Video Demo Link
-
+[https://drive.google.com/file/d/1vm2SFgjCPEW_nC_hDLeVlOkoHbLXEl8s/view?usp=sharing](url)
 ## Execution Screenshots
 <img width="2642" height="122" alt="image" src="https://github.com/user-attachments/assets/9d957eae-5bc6-4423-8154-0a2d06e749dc" />
 Milestone 2 and 3 self-checks. Milestone 2 checks grayscale conversion math and median filter. Milestone 3 checks adaptive window, bit-exact integral images on C vs AVX2, C vs AVX2 output parity, and low-variance feedback (when area is filled black or white with 0 variance in its rgb values).
