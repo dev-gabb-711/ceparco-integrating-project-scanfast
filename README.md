@@ -11,6 +11,22 @@ Maravilla, Sofia
 Melanio, Marion Zane
 
 # Final Milestone Update
+
+### Milestone 3 — AVX2-Optimized Sauvola Binarization
+
+- <mark>Implement resolution-adaptive window selection based on image dimensions.</mark>
+- <mark>Implement the sequential C version of the dual integral images, storing the sum of pixel intensities and the sum of squared intensities.</mark>
+- <mark>Implement the AVX2 version of integral-image construction, ensuring correct prefix sums across vector boundaries and image rows.</mark>
+- <mark>Implement AVX2 vectorized Sauvola threshold calculations, including the low-variance fallback condition.</mark>
+- <mark>Verify the binarized output against the sequential C implementation.</mark>
+
+### Milestone 4 — Integration, Benchmarking & Final Analysis
+
+- <mark>Connect the preprocessed output to Quirc using the input format required by the decoder.</mark>
+- <mark>Run tests on the selected QR code dataset.</mark>
+- <mark>Compare sequential C and AVX2 execution time, speedup, output correctness, and QR code decoding success.</mark>
+- <mark>Summarize the results and limitations of the implementation.</mark>
+
 ## Video Demo Link
 
 ## Execution Screenshots
@@ -40,6 +56,65 @@ It is also notable that cycles per pixel significantly improve when it is run wi
 <img width="2398" height="636" alt="image" src="https://github.com/user-attachments/assets/0310551d-9d80-48e0-9221-0ba1f4de34c4" />
 
 From the results, we can say that with a median filter threshold of 10, the AVX2 Sauvola implementation exceeds its C counterpart in performance, saving 7-8 machine cycles per pixel for each dataset. It is also remarkable that the preprocessing done significantly improved the performance of the scanner, especially with codes littered with salt-and-pepper noise. 
+
+## Design Methodology
+The ScanFast pipeline comprises five distinct stages:
+**stb_image load → rgb_to_gray → selective_median (denoise) → Sauvola binarize → quirc decode**
+
+Loading and decoding utilized existing open-source libraries. For image loading, stb_image turns files into byte arrays that the pipeline can process. Quirc, on the other hand, is used for detecting and decoding QR codes. This stage is the end consumer of the pipeline and also the measure of its value. `evaluate_folder` decodes both the raw grayscale image and the preprocessed image, compares each decoded payload against the ground-truth file loaded by load_ground_truth and lookup_gt, and reports the two decode rates side by side.
+
+### Grayscale Conversion
+The conversion is performed by `rgb_to_gray` in `baseline_sauvola.c`, which handles 1, 2, 3 and 4 channel inputs. For RGB data it computes luminance as (77R + 150G + 29B) >> 8. The weights approximate the standard 0.299, 0.587 and 0.114 coefficients scaled by 256, so the whole conversion uses integer multiplies and a shift instead of floating-point arithmetic. This is cheap, deterministic across machines, and easy to verify by hand. The self-test in verify_milestone2 checks it on pure red, green, blue and white pixels (expecting 76, 149, 28 and 255). For images with transparency (2 or 4 channels), the result is composited onto a white background using (y·a + 255·(255−a) + 127) / 255, so transparent regions become white. QR codes are dark modules on a light background, and treating transparency as white matches that expectation instead of letting transparent pixels turn black.
+
+### Denoising 
+Denoising is performed by `selective_median` in `baseline_sauvola.c` and applied repeatedly by `denoise_passes` in `main.c`, which uses three passes in the evaluation. The filter examines each 3×3 neighborhood and replaces the center pixel with the neighborhood median only if the center differs from the neighborhood mean by more than a threshold (noise_thresh in the configuration). A plain median filter would be simpler, but it rounds off corners and thins the edges of QR modules. The selective version leaves ordinary pixels untouched and corrects only outliers, so isolated speckle is removed while module edges stay sharp. To avoid a division per pixel, which consumes a lot of cycles, the comparison is rewritten as `|9·center − sum| > 9·thresh`, which is mathematically equivalent and uses only integer operations. The one-pixel border is copied unchanged, since a full neighborhood isn't available there. The threshold value was chosen empirically by `sweep_noise_threshold` in `main.c`, which tests values from 10 to 150 on the noisy set and records the results in a CSV file. 
+
+#### Supplementary Stages: Window Selection and Integral Images
+These two stages are needed for the binarization process for both C and AVX2. The size of the local window used for binarization is chosen by `scanfast_resolve_window` in `baseline_sauvola.c`. If the configuration does not specify a window, the function uses about one sixteenth of the shorter image dimension, clamped to the range 15 to 127. This keeps the window large enough to span a QR module and its surroundings at high resolution, without becoming so large that it blurs local contrast, or so small that it sees only noise at low resolution. The result is capped at the image size and forced to be odd so that the window has a well-defined center pixel. Both the C and AVX2 implementations call this same function, which guarantees that they use identical windows. 
+
+Local statistics are made cheap by `integral_images_c` (reference) and `integral_images_avx2` (optimized) building two summed-area tables. One holds the running sum of pixel values and the other holds the running sum of squared pixel values. Both have an extra zero row and column so that the sum over any rectangular window requires only four lookups (bottom-right minus top-right minus bottom-left plus top-left). This makes the cost per pixel independent of window size. The sum table uses 32-bit integers, which are sufficient for sums of 8-bit values, while the squared-sum table uses 64-bit integers because squared intensities accumulated over a large area can overflow 32 bits.
+
+The AVX2 version processes eight pixels at a time. A prefix sum, which is normally sequential, is computed across all lanes with prefix_sum_epi32 and prefix_sum_epi64 using shift-and-add steps. Because AVX2 shifts operate only within each 128-bit half, a final step carries the total of the lower half into the upper half. A running carry register links consecutive blocks within a row, and the row above is then added to complete the two-dimensional sum. Squared values are widened to 64 bits and handled in two halves. Leftover pixels, when the width is not a multiple of eight, are handled by a scalar loop.
+
+### Sauvola Binarization
+#### C Implementation
+The binarization is defined by `sauvola_binarize_c` in `baseline_sauvola.c`. It was chosen over a global threshold because shadows and glare shift the brightness of the background across the image, and only a local threshold can follow that change. For every pixel, the function gets the window sum and squared sum from the integral images, computes the mean and the variance (the mean of squares minus the square of the mean), and sets the threshold to `mean · (1 + k · (stddev / R − 1))`, which is Sauvola's formula with configurable parameters k and R. The pixel becomes 255 if it is brighter than the threshold and 0 otherwise. Near the image edges the window is clamped, so the area used for the mean is recomputed for each pixel. When the local variance is at or below `SAUVOLA_VAR_FLOOR`, the function uses the fixed `SAUVOLA_FALLBACK_THRESH` instead. In a perfectly flat region, the formula would place the threshold close to the pixel value itself, and the result would depend on rounding error, so the fallback gives a stable decision. 
+
+#### AVX2 Implementation
+The optimized binarization is `sauvola_binarize_avx2` in `avx2_sauvola.c`. Each row is divided into three zones. The left border is handled by `eval_sauvola_scalar`, which mirrors the reference arithmetic. The interior, where the window is always full and the area is therefore constant across the row, is handled by eval_sauvola_vec8, which evaluates eight pixels per call, with two calls per loop iteration for sixteen pixels. The tail and right border use the scalar function again. The vector path performs the same four-corner lookups, computes the mean, variance, square root and threshold in single-precision vectors, and replaces the low-variance branch with a mask and a blend, so every lane follows the same instructions. The 32-bit comparison masks are then packed down to bytes of 0 and 255 and stored sixteen at a time.
+
+The central design constraint is exact agreement with the C version. AVX2 has no unsigned-integer-to-float conversion, so `cvt_epu32_ps` and `cvt_epu64x8_ps` split values into 16-bit and 32-bit pieces and recombine them with fused multiply-add so the result matches C's float cast bit for bit. Without this, a threshold that differed in its last bit could flip a pixel and make the two outputs diverge. This relies on squared sums staying below 2³², which holds for windows of roughly 255 pixels or fewer and therefore covers the automatic range.
+
+## Testing Methodology
+### Self Tests
+`verify_milestone2` checks grayscale conversion on pure red, green, blue and white pixels (expecting 76, 149, 28 and 255). It also checks that selective_median removes a single bright speck from a small patch containing a sharp edge. `verify_milestone3` checks adaptive window selection on 256, 512 and 1024 pixel images (expecting 15, 31 and 63). The upper clamp (127) and the odd-size correction are not covered, which is a gap that one extra case could close.
+
+### Parity Tests
+Parity is the central correctness test, since the optimized version must match the reference exactly. It is checked at three levels:
+
+- Integral images: the C and AVX2 tables are compared byte for byte with memcmp on a synthetic 137×93 image (a brightness gradient with dark checkerboard modules). The width is not a multiple of 8, so the scalar tail and the carry handoff are exercised.
+- Binarized output: sauvola_binarize_c and sauvola_binarize_avx2 are compared on the same synthetic image, with mismatching pixels counted.
+- Real images: evaluate_folder runs memcmp on every dataset image and reports the first differing pixel if the outputs disagree. The folder summary prints ALL EXACT or MISMATCH.
+
+A separate fallback test binarizes flat images of intensity 25 and 230. The center pixel must come out 0 and 255 respectively. It checks one pixel per image on the AVX2 path only.
+
+### Effectiveness Evaluation
+`evaluate_folder` decodes every image with quirc twice, once from raw grayscale (the baseline) and once from the fully preprocessed result. It uses three datasets: clean, noisy and glare. A decode counts as successful only if the payload exactly matches the entry in expected.txt. If a file has no ground-truth entry, any successful decode passes without a content check.
+
+### Parameter Tuning 
+`sweep_noise_threshold` tests median thresholds from 10 to 150 in steps of 10 on the noisy set and writes the results to `output/noise_sweep.csv`. Results were identical across 10 to 90, so 10 was chosen from that plateau. The sweep uses one median pass while the final pipeline uses three, so it guides the choice and does not replicate the final pipeline. Further sweeps over downscale factor, passes, window size and k (`sweep_pipeline`, `sweep_sauvola_params`) are included but disabled by default.
+
+### Performance Benchmarking
+`bench_sauvola` makes 3 warm-up calls and then 30 timed calls per implementation, both on the same denoised input. It reports the median time and the best-of-30 cycle count (from __rdtsc). The timed region is only the binarization function, including its allocation and integral-image construction. Loading, grayscale conversion, denoising and decoding are excluded. Results are given as ms/MP, cycles per pixel and speedup (C median / AVX2 median).
+
+## AHA Moments
+- SIMD speedup is capped by memory bandwidth, not just instruction width. Processing 8 pixels per instruction did not give 8x. We got about 1.9x, because the 64-bit squared-sum integral image is around 8 MB for a 1000x1000 image, and the CPU spends much of its time waiting on memory. SIMD pays off most when the work is compute-bound.
+- A prefix sum is hard to vectorize because of its dependency chain. Each output depends on the one before it. In AVX2 it needs log-step shifts inside each register, plus an extra permute and blend to carry the sum across the two 128-bit lanes (shuffles do not cross lanes), plus a carry between blocks and between rows. This is why parity testing matters.
+- Speedup was about 2.2x in Debug but about 1.9x in Release, because the compiler also optimizes the sequential C. A speedup is only meaningful against a fairly optimized baseline.
+- Algorithm-level parameters can beat low-level optimization. Lowering Sauvola's k from 0.2 to 0.1 raised glare decoding from 1/10 to 5/10 without touching any AVX2 code. Going from 1 to 3 median passes raised noisy decoding from 4/12 to 7/12.
+- Sauvola's formula behaves differently depending on window size relative to the QR modules. On the 9 MP glare images, the auto window is capped at 127 px, which covers only a few modules. Larger windows or a different k changed results a lot, which showed that "resolution-adaptive" depends on the module size, not just the image size.
+- Selective median has a hard limit. It assumes most of a pixel's 3x3 neighbors are clean. At very high noise density that assumption fails, so no threshold can fix it. That is a property of the algorithm, not something tuning can solve.
+- Quirc actually rejects some QRs even without our preprocessing because of the rounded/circular finder eyes, rejecting some of the pictures in our dataset. As long as the three corner squares have sharp 90-degree corners, Quirc reads them fine (even the dotted and diamond ones).
 
 # Project Mid-Milestone Update
 ### Milestone 1 — Baseline Infrastructure & Dataset Setup
