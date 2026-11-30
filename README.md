@@ -10,7 +10,27 @@ Maravilla, Sofia
 
 Melanio, Marion Zane
 
-## Project Milestone Update
+# Final Milestone Update
+## Video Demo Link
+
+## Execution Screenshots
+<img width="2642" height="122" alt="image" src="https://github.com/user-attachments/assets/9d957eae-5bc6-4423-8154-0a2d06e749dc" />
+Milestone 2 and 3 self-checks. Milestone 2 checks grayscale conversion math and median filter. Milestone 3 checks adaptive window, bit-exact integral images on C vs AVX2, C vs AVX2 output parity, and low-variance feedback (when area is filled black or white with 0 variance in its rgb values).
+
+<img width="1098" height="646" alt="image" src="https://github.com/user-attachments/assets/62e896e9-a626-4cc5-bfdf-fe0452a1143a" />
+Choosing the best median noise threshold by sweeping the denoising window on the noisy dataset, calculating the best value on performance.
+
+<img width="2408" height="634" alt="image" src="https://github.com/user-attachments/assets/44acd4c8-32cb-4978-8421-88f9c9b89841" />
+Performance of raw vs denoised, C vs AVX2 Sauvola implementation, speedup, median of 30 trial runs of Sauvola C and AVX2. Timed processes are:
+- `malloc` and `free` of the two integral images.
+- Building integral images.
+- Resolving window size.
+- The per-pixel mean, variance, threshold, and compare loop.
+Performance comparisons are similar for the noise and glare datasets.
+<img width="2284" height="710" alt="image" src="https://github.com/user-attachments/assets/a5a7a7eb-01a3-4577-a88c-18baffd1e040" />
+<img width="2448" height="644" alt="image" src="https://github.com/user-attachments/assets/6fb62334-f9b5-420d-b6da-eeeb40036b2b" />
+
+# Project Mid-Milestone Update
 ### Milestone 1 — Baseline Infrastructure & Dataset Setup
 
 - <mark>Build a C test harness to load QR code images under different conditions, including clean images, salt-and-pepper noise, and uneven lighting.</mark>
@@ -100,7 +120,7 @@ Configurations are set to x64 for pure C files, quirc and AVX2 SIMD. **Project p
 4. Debugging Working Directory: `$(ProjectDir)..` to involve relative paths from different folderes in root. 
 
     
-## Original Proposal
+# Original Proposal
 ## Abstract
 <mark>ScanFast is an image preprocessing program written in C and x86-64 Assembly that aims to improve the processing speed of QR code images before they are passed to an existing QR code decoder such as Quirc. The project focuses on AVX2 SIMD optimization of resolution-adaptive Sauvola binarization, which converts grayscale images into black-and-white images using local image statistics. Grayscale conversion and selective median filtering will serve as supporting preprocessing steps. A sequential C implementation will be used as the baseline and compared with the AVX2-optimized implementation in terms of execution time, output correctness, and QR code decoding success rate. The project will test images under different conditions, including clean images, salt-and-pepper noise, and uneven lighting.</mark>
 
