@@ -21,14 +21,25 @@ Milestone 2 and 3 self-checks. Milestone 2 checks grayscale conversion math and 
 Choosing the best median noise threshold by sweeping the denoising window on the noisy dataset, calculating the best value on performance.
 
 <img width="2408" height="634" alt="image" src="https://github.com/user-attachments/assets/44acd4c8-32cb-4978-8421-88f9c9b89841" />
-Performance of raw vs denoised, C vs AVX2 Sauvola implementation, speedup, median of 30 trial runs of Sauvola C and AVX2. Timed processes are:
+Performance of raw vs denoised, C vs AVX2 Sauvola implementation, cycle per second, speedup, median of 30 trial runs of Sauvola C and AVX2. Timed processes are:
+
 - `malloc` and `free` of the two integral images.
 - Building integral images.
 - Resolving window size.
 - The per-pixel mean, variance, threshold, and compare loop.
+
 Performance comparisons are similar for the noise and glare datasets.
+
 <img width="2284" height="710" alt="image" src="https://github.com/user-attachments/assets/a5a7a7eb-01a3-4577-a88c-18baffd1e040" />
 <img width="2448" height="644" alt="image" src="https://github.com/user-attachments/assets/6fb62334-f9b5-420d-b6da-eeeb40036b2b" />
+
+It is also notable that cycles per pixel significantly improve when it is run without using debug because the static inline functions are run as actual functions when debugged. The image below describes the new set of cycles per pixel when built and ran with release instead of debug.
+
+<img width="2410" height="632" alt="image" src="https://github.com/user-attachments/assets/f48feb38-36b8-4bf9-ae59-e0ecbd7523e0" />
+<img width="2268" height="712" alt="image" src="https://github.com/user-attachments/assets/546024dc-e6c2-4226-8df2-c07463e37090" />
+<img width="2398" height="636" alt="image" src="https://github.com/user-attachments/assets/0310551d-9d80-48e0-9221-0ba1f4de34c4" />
+
+From the results, we can say that with a median filter threshold of 10, the AVX2 Sauvola implementation exceeds its C counterpart in performance, saving 7-8 machine cycles per pixel for each dataset. It is also remarkable that the preprocessing done significantly improved the performance of the scanner, especially with codes littered with salt-and-pepper noise. 
 
 # Project Mid-Milestone Update
 ### Milestone 1 — Baseline Infrastructure & Dataset Setup
