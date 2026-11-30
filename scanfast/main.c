@@ -15,6 +15,9 @@
 
 #define MAX_GT 256
 #define MAX_TEXT 2048
+#define TRIALS 30
+static void denoise_passes(const uint8_t* in, uint8_t* out, uint8_t* tmp,
+    int w, int h, int thresh, int passes);
 
 typedef struct {
     char filename[128];
@@ -30,6 +33,47 @@ static double now_ms(void) {
     QueryPerformanceCounter(&t);
     return (double)t.QuadPart * 1000.0 / (double)freq.QuadPart;
 }
+
+static int write_pgm(const char* path, const uint8_t* img, int w, int h) {
+    FILE* f = fopen(path, "wb");
+    if (!f) return 0;
+    fprintf(f, "P5\n%d %d\n255\n", w, h);
+    size_t n = (size_t)w * (size_t)h;
+    size_t wr = fwrite(img, 1, n, f);
+    fclose(f);
+    return wr == n;
+}
+
+static int cmp_d(const void* a, const void* b) {
+    double d = *(const double*)a - *(const double*)b;
+    return (d > 0) - (d < 0);
+}
+
+typedef void (*sauvola_fn)(const uint8_t*, uint8_t*, int, int, ScanFastConfig);
+
+typedef struct { double best_ms, median_ms; uint64_t best_cycles; } BenchResult;
+
+static BenchResult bench_sauvola(sauvola_fn fn, const uint8_t* in, uint8_t* out,
+    int w, int h, ScanFastConfig cfg) {
+    double t[TRIALS];
+    uint64_t best_cyc = ~0ULL;
+    for (int i = 0; i < 3; i++) fn(in, out, w, h, cfg);      // warm-up
+    for (int i = 0; i < TRIALS; i++) {
+        uint64_t c0 = __rdtsc();
+        double t0 = now_ms();
+        fn(in, out, w, h, cfg);
+        double t1 = now_ms();
+        uint64_t c1 = __rdtsc();
+        t[i] = t1 - t0;
+        if (c1 - c0 < best_cyc) best_cyc = c1 - c0;
+    }
+    qsort(t, TRIALS, sizeof(double), cmp_d);
+    BenchResult r = { t[0], t[TRIALS / 2], best_cyc };
+    return r;
+}
+
+
+
 
 static int is_image_file(const char* name) {
     const char* ext = strrchr(name, '.');
@@ -59,6 +103,8 @@ static int load_ground_truth(const char* path, GroundTruth* list, int max_items)
 
         char* text = sep + 1;
         while (*text == ' ' || *text == '\t') text++;
+        size_t tl = strlen(text);
+        while (tl > 0 && (text[tl - 1] == ' ' || text[tl - 1] == '\t' || text[tl - 1] == '\r')) text[--tl] = '\0';
 
         strncpy(list[count].filename, line, sizeof(list[count].filename) - 1);
         list[count].filename[sizeof(list[count].filename) - 1] = '\0';
@@ -234,7 +280,7 @@ static void verify_milestone3(void) {
 static void evaluate_folder(const char* label, const char* folder,
     const GroundTruth* gt, int gt_count,
     ScanFastConfig cfg, int export_sample) {
-    (void)export_sample;
+    int parity_pass = 0, parity_total = 0;
     char pattern[512];
     snprintf(pattern, sizeof(pattern), "%s/*", folder);
 
@@ -297,20 +343,43 @@ static void evaluate_folder(const char* label, const char* folder,
         int raw_ok = run_quirc(qr, gray, w, h, raw_text, sizeof(raw_text), &raw_q_ms);
 
         // Supporting preprocessing: Grayscale -> Selective Median[cite: 4]
-        selective_median(gray, denoised, w, h, cfg.noise_thresh);
+        uint8_t* tmp_buf = (uint8_t*)malloc(pixels);
+        denoise_passes(gray, denoised, tmp_buf, w, h, cfg.noise_thresh, 3);
+        free(tmp_buf);
 
         // Principal target comparison: Sequential C vs AVX2 Sauvola binarization[cite: 3]
-        uint64_t cc0 = __rdtsc();
-        double tc0 = now_ms();
-        sauvola_binarize_c(denoised, bin_c, w, h, cfg);
-        double sauvola_c_ms = now_ms() - tc0;
-        uint64_t c_cycles = __rdtsc() - cc0;
+ 
+        BenchResult bc = bench_sauvola(sauvola_binarize_c, denoised, bin_c, w, h, cfg);
+        BenchResult ba = bench_sauvola(sauvola_binarize_avx2, denoised, bin_avx, w, h, cfg);
+        double   sauvola_c_ms = bc.median_ms;
+        double   sauvola_avx_ms = ba.median_ms;
+        uint64_t c_cycles = bc.best_cycles;
+        uint64_t avx_cycles = ba.best_cycles;
 
-        uint64_t ca0 = __rdtsc();
-        double ta0 = now_ms();
-        sauvola_binarize_avx2(denoised, bin_avx, w, h, cfg);
-        double sauvola_avx_ms = now_ms() - ta0;
-        uint64_t avx_cycles = __rdtsc() - ca0;
+        // --- exact parity check ---
+        int parity = (memcmp(bin_c, bin_avx, pixels) == 0);
+        if (!parity) {
+            size_t i = 0;
+            while (i < pixels && bin_c[i] == bin_avx[i]) i++;
+            printf("  [PARITY FAIL] %s first diff at x=%zu y=%zu (C=%u AVX=%u)\n",
+                ffd.cFileName, i % (size_t)w, i / (size_t)w, bin_c[i], bin_avx[i]);
+        }
+        parity_pass += parity;
+        parity_total++;
+
+        // --- PGM export ---
+        if (export_sample) {
+            char base[128];
+            strncpy(base, ffd.cFileName, sizeof(base) - 1);
+            base[sizeof(base) - 1] = '\0';
+            char* dot = strrchr(base, '.');
+            if (dot) *dot = '\0';
+
+            char outp[260];
+            snprintf(outp, sizeof(outp), "output/%s_%s_gray.pgm", label, base);  write_pgm(outp, gray, w, h);
+            snprintf(outp, sizeof(outp), "output/%s_%s_c.pgm", label, base);  write_pgm(outp, bin_c, w, h);
+            snprintf(outp, sizeof(outp), "output/%s_%s_avx.pgm", label, base);  write_pgm(outp, bin_avx, w, h);
+        }
 
         char prep_text[MAX_TEXT] = { 0 };
         double prep_q_ms = 0.0;
@@ -319,9 +388,12 @@ static void evaluate_folder(const char* label, const char* folder,
         const char* expected = lookup_gt(ffd.cFileName, gt, gt_count);
         const char* gt_tag = "";
         if (expected) {
-            gt_tag = (prep_ok && strcmp(expected, prep_text) == 0) ? "[GT OK]" : "[GT FAIL]";
+            int raw_match = raw_ok && strcmp(expected, raw_text) == 0;
+            int prep_match = prep_ok && strcmp(expected, prep_text) == 0;
+            gt_tag = prep_match ? "[GT OK]" : "[GT FAIL]";
+            raw_ok = raw_match;   
+            prep_ok = prep_match;
         }
-
         double speedup = (sauvola_avx_ms > 0.0) ? (sauvola_c_ms / sauvola_avx_ms) : 0.0;
         char dim[32];
         snprintf(dim, sizeof(dim), "%dx%d(%dc)", w, h, ch);
@@ -365,6 +437,8 @@ static void evaluate_folder(const char* label, const char* folder,
             total_c_ms / total_mp, (double)total_c_cycles / (total_mp * 1e6),
             total_avx_ms / total_mp, (double)total_avx_cycles / (total_mp * 1e6),
             avg_speedup);
+        printf("Parity (memcmp C vs AVX2): %d/%d %s\n", parity_pass, parity_total,
+            parity_pass == parity_total ? "ALL EXACT" : "MISMATCH");
     }
     else {
         printf("No images found in %s\n", folder);
@@ -372,88 +446,251 @@ static void evaluate_folder(const char* label, const char* folder,
 }
 
 // Sweeps selective median thresholds on dataset/noisy to pick the best value[cite: 4]
-static void sweep_noise_threshold(const char* folder) {
-    int thresholds[] = { 30, 60, 90, 120, 150 };
-    int num_t = 5;
-
+static int sweep_noise_threshold(const char* folder, ScanFastConfig cfg) {
     printf("\n=== Milestone 2 Noise Threshold Sweep (%s) ===\n", folder);
-    for (int t = 0; t < num_t; t++) {
-        int thresh = thresholds[t];
+    FILE* csv = fopen("output/noise_sweep.csv", "w");
+    if (csv) fprintf(csv, "thresh,decoded,total,success_pct\n");
+
+    int best_t = cfg.noise_thresh;
+    double best_rate = -1.0;
+
+    for (int thresh = 10; thresh <= 150; thresh += 10) {
         char pattern[512];
         snprintf(pattern, sizeof(pattern), "%s/*", folder);
-
         WIN32_FIND_DATAA ffd;
         HANDLE hFind = FindFirstFileA(pattern, &ffd);
         if (hFind == INVALID_HANDLE_VALUE) {
             printf("Folder not found: %s\n", folder);
-            return;
+            if (csv) fclose(csv);
+            return best_t;
         }
 
         struct quirc* qr = quirc_new();
         int total = 0, decoded = 0;
-
         do {
             if (ffd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
             if (!is_image_file(ffd.cFileName)) continue;
 
             char path[512];
             snprintf(path, sizeof(path), "%s/%s", folder, ffd.cFileName);
-
             int w = 0, h = 0, ch = 0;
             uint8_t* img = stbi_load(path, &w, &h, &ch, 0);
             if (!img) continue;
 
             size_t pixels = (size_t)w * (size_t)h;
-            if (pixels == 0 || pixels > MAX_IMAGE_PIXELS) {
-                stbi_image_free(img);
-                continue;
-            }
+            if (pixels == 0 || pixels > MAX_IMAGE_PIXELS) { stbi_image_free(img); continue; }
 
             uint8_t* gray = (uint8_t*)malloc(pixels);
-            uint8_t* denoised = (uint8_t*)malloc(pixels);
-            if (gray && denoised) {
+            uint8_t* den = (uint8_t*)malloc(pixels);
+            uint8_t* bin = (uint8_t*)malloc(pixels);
+            if (gray && den && bin) {
                 rgb_to_gray(img, gray, w, h, ch);
-                selective_median(gray, denoised, w, h, thresh);
+                selective_median(gray, den, w, h, thresh);
+                sauvola_binarize_avx2(den, bin, w, h, cfg);
 
                 char text[MAX_TEXT] = { 0 };
                 double ms = 0.0;
                 total++;
-                decoded += run_quirc(qr, denoised, w, h, text, sizeof(text), &ms);
+                decoded += run_quirc(qr, bin, w, h, text, sizeof(text), &ms);
             }
-
-            free(gray);
-            free(denoised);
+            free(gray); free(den); free(bin);
             stbi_image_free(img);
         } while (FindNextFileA(hFind, &ffd));
 
         FindClose(hFind);
         quirc_destroy(qr);
+        if (total == 0) { printf("No images found in %s\n", folder); break; }
 
-        if (total == 0) {
-            printf("No images found in %s\n", folder);
-            return;
-        }
-        printf("Threshold = %2d -> Decoded %d/%d (%.1f%%)\n",
-            thresh, decoded, total, 100.0 * decoded / total);
+        double rate = 100.0 * decoded / total;
+        printf("Threshold = %3d -> Decoded %d/%d (%.1f%%)\n", thresh, decoded, total, rate);
+        if (csv) fprintf(csv, "%d,%d,%d,%.1f\n", thresh, decoded, total, rate);
+        if (rate > best_rate) { best_rate = rate; best_t = thresh; }  // tie = lower thresh wins
     }
+    if (csv) fclose(csv);
+    printf("BEST noise_thresh = %d (%.1f%%)\n", best_t, best_rate);
+    return best_t;
+}
+
+static void box_downscale(const uint8_t* src, int w, int h, int f, uint8_t* dst) {
+    int nw = w / f, nh = h / f;
+    for (int y = 0; y < nh; y++) {
+        for (int x = 0; x < nw; x++) {
+            unsigned sum = 0;
+            for (int dy = 0; dy < f; dy++)
+                for (int dx = 0; dx < f; dx++)
+                    sum += src[(size_t)(y * f + dy) * w + (x * f + dx)];
+            dst[(size_t)y * nw + x] = (uint8_t)(sum / (unsigned)(f * f));
+        }
+    }
+}
+
+static void denoise_passes(const uint8_t* in, uint8_t* out, uint8_t* tmp,
+    int w, int h, int thresh, int passes) {
+    size_t n = (size_t)w * h;
+    selective_median(in, out, w, h, thresh);
+    for (int p = 1; p < passes; p++) {
+        selective_median(out, tmp, w, h, thresh);
+        memcpy(out, tmp, n);
+    }
+}
+
+// Tries every (downscale factor, median passes) combo on a folder
+static void sweep_pipeline(const char* folder, ScanFastConfig cfg) {
+    int factors[] = { 1 };
+    int passes_list[] = { 3, 4, 5, 6, 8 };
+    printf("\n=== Pipeline Sweep (%s) ===\n", folder);
+
+    for (int fi = 0; fi < 1; fi++) {
+        for (int pi = 0; pi < 3; pi++) {
+            int f = factors[fi], passes = passes_list[pi];
+            char pattern[512];
+            snprintf(pattern, sizeof(pattern), "%s/*", folder);
+            WIN32_FIND_DATAA ffd;
+            HANDLE hFind = FindFirstFileA(pattern, &ffd);
+            if (hFind == INVALID_HANDLE_VALUE) { printf("Folder not found\n"); return; }
+
+            struct quirc* qr = quirc_new();
+            int total = 0, decoded = 0;
+            do {
+                if (ffd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+                if (!is_image_file(ffd.cFileName)) continue;
+                char path[512];
+                snprintf(path, sizeof(path), "%s/%s", folder, ffd.cFileName);
+                int w = 0, h = 0, ch = 0;
+                uint8_t* img = stbi_load(path, &w, &h, &ch, 0);
+                if (!img) continue;
+                size_t px = (size_t)w * h;
+                if (px == 0 || px > MAX_IMAGE_PIXELS) { stbi_image_free(img); continue; }
+
+                int nw = w / f, nh = h / f;
+                size_t np = (size_t)nw * nh;
+                uint8_t* gray = (uint8_t*)malloc(px);
+                uint8_t* small = (uint8_t*)malloc(np);
+                uint8_t* den = (uint8_t*)malloc(np);
+                uint8_t* tmp = (uint8_t*)malloc(np);
+                uint8_t* bin = (uint8_t*)malloc(np);
+                if (gray && small && den && tmp && bin && nw >= 32 && nh >= 32) {
+                    rgb_to_gray(img, gray, w, h, ch);
+                    if (f == 1) memcpy(small, gray, np);
+                    else box_downscale(gray, w, h, f, small);
+                    denoise_passes(small, den, tmp, nw, nh, cfg.noise_thresh, passes);
+                    sauvola_binarize_avx2(den, bin, nw, nh, cfg);
+                    char text[MAX_TEXT] = { 0 };
+                    double ms = 0.0;
+                    total++;
+                    decoded += run_quirc(qr, bin, nw, nh, text, sizeof(text), &ms);
+                }
+                free(gray); free(small); free(den); free(tmp); free(bin);
+                stbi_image_free(img);
+            } while (FindNextFileA(hFind, &ffd));
+            FindClose(hFind);
+            quirc_destroy(qr);
+
+            printf("downscale 1/%d, median passes %d -> %d/%d (%.1f%%)\n",
+                f, passes, decoded, total, total ? 100.0 * decoded / total : 0.0);
+        }
+    }
+}
+
+static void sweep_sauvola_params(const char* folder, const GroundTruth* gt, int gt_count, ScanFastConfig base) {
+    const int   F[] = { 1, 2, 4 };
+    const int   W[] = { 0, 31, 63, 127, 255 };       // 0 = auto
+    const float K[] = { 0.1f, 0.2f, 0.34f, 0.5f };
+    int hits[3][5][4] = { 0 };
+    int total = 0;
+
+    char pattern[512];
+    snprintf(pattern, sizeof(pattern), "%s/*", folder);
+    WIN32_FIND_DATAA ffd;
+    HANDLE hFind = FindFirstFileA(pattern, &ffd);
+    if (hFind == INVALID_HANDLE_VALUE) { printf("Folder not found: %s\n", folder); return; }
+    struct quirc* qr = quirc_new();
+
+    do {
+        if (ffd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+        if (!is_image_file(ffd.cFileName)) continue;
+        char path[512];
+        snprintf(path, sizeof(path), "%s/%s", folder, ffd.cFileName);
+        int w = 0, h = 0, ch = 0;
+        uint8_t* img = stbi_load(path, &w, &h, &ch, 0);
+        if (!img) continue;
+        size_t px = (size_t)w * h;
+        if (px == 0 || px > MAX_IMAGE_PIXELS) { stbi_image_free(img); continue; }
+
+        const char* expected = lookup_gt(ffd.cFileName, gt, gt_count);
+        uint8_t* gray = malloc(px);
+        rgb_to_gray(img, gray, w, h, ch);
+        total++;
+
+        for (int fi = 0; fi < 3; fi++) {
+            int f = F[fi], nw = w / f, nh = h / f;
+            size_t np = (size_t)nw * nh;
+            uint8_t* small = malloc(np);
+            uint8_t* den = malloc(np);
+            uint8_t* bin = malloc(np);
+            if (small && den && bin && nw >= 32 && nh >= 32) {
+                if (f == 1) memcpy(small, gray, np);
+                else {
+                    for (int y = 0; y < nh; y++)
+                        for (int x = 0; x < nw; x++) {
+                            unsigned s = 0;
+                            for (int dy = 0; dy < f; dy++)
+                                for (int dx = 0; dx < f; dx++)
+                                    s += gray[(size_t)(y * f + dy) * w + (x * f + dx)];
+                            small[(size_t)y * nw + x] = (uint8_t)(s / (unsigned)(f * f));
+                        }
+                }
+                selective_median(small, den, nw, nh, 30);
+                for (int wi = 0; wi < 5; wi++) {
+                    for (int ki = 0; ki < 4; ki++) {
+                        ScanFastConfig c = base;
+                        c.window_size = W[wi];
+                        c.sauvola_k = K[ki];
+                        sauvola_binarize_avx2(den, bin, nw, nh, c);
+                        char text[MAX_TEXT] = { 0 };
+                        double ms = 0;
+                        int ok = run_quirc(qr, bin, nw, nh, text, sizeof(text), &ms);
+                        if (ok && expected && strcmp(expected, text) == 0) hits[fi][wi][ki]++;
+                    }
+                }
+            }
+            free(small); free(den); free(bin);
+        }
+        free(gray);
+        stbi_image_free(img);
+    } while (FindNextFileA(hFind, &ffd));
+    FindClose(hFind);
+    quirc_destroy(qr);
+
+    printf("\n=== Sauvola Parameter Sweep (%s, GT-correct, %d images) ===\n", folder, total);
+    printf("%-9s %-7s %-5s %s\n", "downscale", "window", "k", "decoded");
+    for (int fi = 0; fi < 3; fi++)
+        for (int wi = 0; wi < 5; wi++)
+            for (int ki = 0; ki < 4; ki++)
+                printf("1/%-7d %-7d %-5.2f %d/%d\n", F[fi], W[wi], K[ki], hits[fi][wi][ki], total);
 }
 
 int main(void) {
     _mkdir("output");
 
     GroundTruth gt[MAX_GT];
-    int gt_count = load_ground_truth("dataset/ground_truth.txt", gt, MAX_GT);
+    int gt_count = load_ground_truth("dataset/expected.txt", gt, MAX_GT);
     printf("ScanFast Test Harness | Ground-truth entries loaded: %d\n", gt_count);
 
     verify_milestone2();
     verify_milestone3();
 
-    ScanFastConfig cfg = { 120, 0.2f, 128.0f, 0 };
+    ScanFastConfig cfg = { 30, 0.1f, 128.0f, 0 };   // k = 0.1
+    sweep_noise_threshold("dataset/noisy", cfg);   // para sa CSV at table lang
+    cfg.noise_thresh = 10;   // plateau (10 hanggang 90 pareho ang resulta); gamitin ang default
+
     evaluate_folder("clean", "dataset/clean", gt, gt_count, cfg, 1);
     evaluate_folder("noisy", "dataset/noisy", gt, gt_count, cfg, 1);
-    evaluate_folder("uneven_lighting", "dataset/uneven_lighting", gt, gt_count, cfg, 1);
+    evaluate_folder("glare", "dataset/glare", gt, gt_count, cfg, 1);
 
-    sweep_noise_threshold("dataset/noisy");
+    //sweep_pipeline("dataset/noisy", cfg);   // experiment lang, hindi opisyal
+    //sweep_sauvola_params("dataset/glare", gt, gt_count, cfg);
+    //sweep_sauvola_params("dataset/clean", gt, gt_count, cfg);   // regression check
 
     return 0;
 }
